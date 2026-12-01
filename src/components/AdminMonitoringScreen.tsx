@@ -52,6 +52,8 @@ import {
   fetchAllEmployees,
   fetchRecentSessions,
   fetchRecentActivityLogs,
+  fetchActivityLogsByDateRange,
+  fetchWorkSessionsByDateRange,
   fetchEmployeeActivity,
   getMonitoringSettings,
   updateMonitoringSettings,
@@ -210,7 +212,6 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
   const [accessControlSearch, setAccessControlSearch] = useState('');
   const [accessControlTab, setAccessControlTab] = useState<'mac-agent' | 'timesheet'>('mac-agent');
   const [timesheetVerificationError, setTimesheetVerificationError] = useState('');
-  const [_allRecentSessions, setAllRecentSessions] = useState<WorkSession[]>([]);
 
   // Employee Add / App Config State
   const [isAddEmployeeModalOpen, setIsAddEmployeeModalOpen] = useState(false);
@@ -647,7 +648,6 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
           timesheetStatus: previousStatuses.get(employee.id) ?? null,
         }));
       });
-      setAllRecentSessions(allSessions);
       setStatusDistribution([
         { name: 'Online', value: statusCounts.online, color: '#10b981' },
         { name: 'Idle', value: statusCounts.idle, color: '#f59e0b' },
@@ -1097,31 +1097,89 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
     document.body.removeChild(link);
   };
 
-  const getDetailedReportData = () => {
+  const getDetailedReportData = async () => {
     const employeesById = new Map(employeesList.map(employee => [employee.id, employee]));
     const search = reportSearch.trim().toLowerCase();
-    const sessions = _allRecentSessions
-      .filter(session => session.session_date >= reportStartDate && session.session_date <= reportEndDate)
-      .filter(session => {
-        const employee = employeesById.get(session.employee_id);
-        const department = employee?.department || 'Unknown';
-        if (reportDeptFilter !== 'All Departments' && department !== reportDeptFilter) return false;
-        if (!search) return true;
-        return [
-          employee?.name,
-          employee?.employee_code,
-          employee?.email,
-          session.employee_id,
-        ].some(value => value?.toLowerCase().includes(search));
-      })
-      .sort((a, b) => b.session_date.localeCompare(a.session_date));
+    const [logs, sessions] = await Promise.all([
+      fetchActivityLogsByDateRange(reportStartDate, reportEndDate),
+      fetchWorkSessionsByDateRange(reportStartDate, reportEndDate),
+    ]);
+    const getEmployeeName = (employeeId: string) => employeesById.get(employeeId)?.name || 'Unknown employee';
+    const getEmployeeEmail = (employeeId: string) => employeesById.get(employeeId)?.email || '';
+    const getLocalDateKey = (value: string) => {
+      const date = new Date(value);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    };
+    const matchesReportFilters = (employeeId: string) => {
+      const employee = employeesById.get(employeeId);
+      if (reportDeptFilter !== 'All Departments' && (employee?.department || 'Unknown') !== reportDeptFilter) return false;
+      if (!search) return true;
+      return [
+        employee?.name,
+        employee?.employee_code,
+        employee?.email,
+        employeeId,
+      ].some(value => value?.toLowerCase().includes(search));
+    };
 
-    const headers = [
+    type DailySummary = {
+      date: string;
+      employeeId: string;
+      sessions: number;
+      activeSeconds: number;
+      idleSeconds: number;
+      productiveSeconds: number;
+      punchInTime: string;
+      startedWorkTime: string;
+      endedWorkTime: string;
+      planSubmitted: boolean;
+      planTexts: Set<string>;
+    };
+    const dailySummaries = new Map<string, DailySummary>();
+    const earlierTime = (left: string, right: string) => {
+      if (!left) return right;
+      if (!right) return left;
+      return left <= right ? left : right;
+    };
+    const laterTime = (left: string, right: string) => {
+      if (!left) return right;
+      if (!right) return left;
+      return left >= right ? left : right;
+    };
+    sessions.filter(session => matchesReportFilters(session.employee_id)).forEach(session => {
+      const key = `${session.session_date}:${session.employee_id}`;
+      const summary = dailySummaries.get(key) || {
+        date: session.session_date,
+        employeeId: session.employee_id,
+        sessions: 0,
+        activeSeconds: 0,
+        idleSeconds: 0,
+        productiveSeconds: 0,
+        punchInTime: '',
+        startedWorkTime: '',
+        endedWorkTime: '',
+        planSubmitted: false,
+        planTexts: new Set<string>(),
+      };
+      summary.sessions += 1;
+      summary.activeSeconds += session.active_seconds || 0;
+      summary.idleSeconds += session.idle_seconds || 0;
+      summary.productiveSeconds += session.productive_seconds || 0;
+      summary.punchInTime = earlierTime(summary.punchInTime, session.punch_in_time || '');
+      summary.startedWorkTime = earlierTime(summary.startedWorkTime, session.started_work_time || '');
+      summary.endedWorkTime = laterTime(summary.endedWorkTime, session.ended_work_time || '');
+      summary.planSubmitted ||= session.plan_submitted;
+      if (session.plan_text?.trim()) summary.planTexts.add(session.plan_text.trim());
+      dailySummaries.set(key, summary);
+    });
+
+    const dailyHeaders = [
+      'Activity Date',
+      'Employee Name',
       'Employee Code',
-      'Employee',
-      'Department',
       'Email',
-      'Session Date',
+      'Department',
+      'Sessions',
       'Punch In',
       'Work Started',
       'Work Ended',
@@ -1129,67 +1187,141 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
       'Active Hours',
       'Idle Hours',
       'Productive Hours',
-      'Productivity %',
+      'Productivity (%)',
       'Plan Submitted',
       'Plan',
     ];
-    const formatDateTime = (value: string | null | undefined) => {
+    const formatReportTime = (value: string) => {
       if (!value) return '';
       const date = new Date(value);
-      return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+      return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString();
     };
-    const rows = sessions.map(session => {
-      const employee = employeesById.get(session.employee_id);
-      const activeHours = session.active_seconds / 3600;
-      const idleHours = session.idle_seconds / 3600;
-      const productiveHours = session.productive_seconds / 3600;
+    const dailyRows = Array.from(dailySummaries.values())
+      .sort((a, b) =>
+        a.date.localeCompare(b.date) ||
+        getEmployeeName(a.employeeId).localeCompare(getEmployeeName(b.employeeId))
+      )
+      .map(summary => {
+        const employee = employeesById.get(summary.employeeId);
+        const activeHours = summary.activeSeconds / 3600;
+        const idleHours = summary.idleSeconds / 3600;
+        const productiveHours = summary.productiveSeconds / 3600;
+        return [
+          summary.date,
+          getEmployeeName(summary.employeeId),
+          employee?.employee_code || '',
+          getEmployeeEmail(summary.employeeId),
+          employee?.department || 'Unknown',
+          summary.sessions,
+          formatReportTime(summary.punchInTime),
+          formatReportTime(summary.startedWorkTime),
+          formatReportTime(summary.endedWorkTime),
+          Number((activeHours + idleHours).toFixed(2)),
+          Number(activeHours.toFixed(2)),
+          Number(idleHours.toFixed(2)),
+          Number(productiveHours.toFixed(2)),
+          activeHours > 0 ? Math.round((summary.productiveSeconds / summary.activeSeconds) * 100) : 0,
+          summary.planSubmitted ? 'Yes' : 'No',
+          Array.from(summary.planTexts).join('\n'),
+        ];
+      });
+
+    const sortedLogs = logs
+      .filter(log => matchesReportFilters(log.employee_id))
+      .sort((a, b) =>
+        getLocalDateKey(a.logged_at).localeCompare(getLocalDateKey(b.logged_at)) ||
+        getEmployeeName(a.employee_id).localeCompare(getEmployeeName(b.employee_id)) ||
+        a.logged_at.localeCompare(b.logged_at) ||
+        a.id.localeCompare(b.id)
+      );
+
+    const headers = [
+      'Activity Date',
+      'Activity Time',
+      'Employee Name',
+      'Email',
+      'Employee Code',
+      'Department',
+      'Employee ID',
+      'Application',
+      'Window Title',
+      'Activity Type',
+      'Idle Reason',
+      'Website',
+      'Duration (seconds)',
+      'Productive',
+      'CPU Usage (%)',
+      'Memory Usage (%)',
+      'Session ID',
+      'Log ID',
+    ];
+    const rows = sortedLogs.map(log => {
+      const employee = employeesById.get(log.employee_id);
+      const loggedAt = new Date(log.logged_at);
       return [
+        getLocalDateKey(log.logged_at),
+        loggedAt.toLocaleTimeString(),
+        getEmployeeName(log.employee_id),
+        getEmployeeEmail(log.employee_id),
         employee?.employee_code || '',
-        employee?.name || session.employee_id,
         employee?.department || 'Unknown',
-        employee?.email || '',
-        session.session_date,
-        formatDateTime(session.punch_in_time),
-        formatDateTime(session.started_work_time),
-        formatDateTime(session.ended_work_time),
-        activeHours + idleHours,
-        activeHours,
-        idleHours,
-        productiveHours,
-        activeHours > 0 ? Math.round((session.productive_seconds / session.active_seconds) * 100) : 0,
-        session.plan_submitted ? 'Yes' : 'No',
-        session.plan_text || '',
+        log.employee_id || '',
+        log.app_name || '',
+        log.window_title || '',
+        log.activity_type.replace(/_/g, ' '),
+        log.idle_reason || '',
+        log.website || '',
+        log.duration_seconds ?? 0,
+        log.productive === undefined ? '' : log.productive ? 'Yes' : 'No',
+        log.cpu_usage ?? '',
+        log.memory_usage ?? '',
+        log.session_id || '',
+        log.id,
       ];
     });
 
-    return { headers, rows };
+    return {
+      dailyHeaders,
+      dailyRows,
+      activityHeaders: headers,
+      activityRows: rows,
+    };
   };
 
   const downloadMasterDetailedExcel = async () => {
     setReportExporting('excel');
     try {
       const { default: ExcelJS } = await import('exceljs');
-      const { headers, rows } = getDetailedReportData();
+      const { dailyHeaders, dailyRows, activityHeaders, activityRows } = await getDetailedReportData();
       const workbook = new ExcelJS.Workbook();
-      const worksheet = workbook.addWorksheet('Detailed Report');
-      worksheet.addRow(headers);
-      rows.forEach(row => worksheet.addRow(row));
-      worksheet.columns = headers.map((header, index) => ({
-        header,
-        key: `column${index}`,
-        width: index === 14 ? 48 : index === 1 || index === 3 ? 26 : 18,
-      }));
-      worksheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-      worksheet.getRow(1).fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FF2563EB' },
+      const addReportSheet = (
+        name: string,
+        headers: string[],
+        rows: Array<Array<string | number>>,
+        widths: number[]
+      ) => {
+        const worksheet = workbook.addWorksheet(name);
+        worksheet.addRow(headers);
+        rows.forEach(row => worksheet.addRow(row));
+        worksheet.columns = headers.map((header, index) => ({
+          header,
+          key: `column${index}`,
+          width: widths[index] || 18,
+        }));
+        worksheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        worksheet.getRow(1).fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: 'FF2563EB' },
+        };
+        worksheet.autoFilter = {
+          from: { row: 1, column: 1 },
+          to: { row: rows.length + 1, column: headers.length },
+        };
+        worksheet.views = [{ state: 'frozen', ySplit: 1 }];
       };
-      worksheet.autoFilter = {
-        from: { row: 1, column: 1 },
-        to: { row: 1, column: headers.length },
-      };
-      worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+      addReportSheet('Daily Summary', dailyHeaders, dailyRows, [14, 26, 16, 30, 22, 12, 18, 18, 18, 14, 14, 14, 16, 16, 16, 48]);
+      addReportSheet('Activity Logs', activityHeaders, activityRows, [14, 16, 26, 30, 16, 22, 18, 28, 36, 20, 36, 30, 20, 18, 16, 16, 24, 40]);
 
       const content = await workbook.xlsx.writeBuffer();
       const blob = new Blob([content], {
@@ -1203,12 +1335,13 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setToastMessage(`Excel report exported (${rows.length} records).`);
+      setToastMessage(`Excel report exported (${dailyRows.length} employee-days, ${activityRows.length} activity logs).`);
       setShowToast(true);
       setTimeout(() => setShowToast(false), 3000);
     } catch (error) {
       console.error('Failed to export detailed Excel report:', error);
-      window.alert('Could not generate the Excel report. Please try again.');
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      window.alert(`Could not generate the Excel activity report: ${message}`);
     } finally {
       setReportExporting(null);
     }
@@ -1221,28 +1354,42 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
         import('jspdf'),
         import('jspdf-autotable'),
       ]);
-      const { headers, rows } = getDetailedReportData();
+      const { dailyHeaders, dailyRows, activityHeaders, activityRows } = await getDetailedReportData();
       const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
-      const title = `Master Detailed Report (${reportStartDate} to ${reportEndDate})`;
+      const title = `Master Detailed Activity Log Report (${reportStartDate} to ${reportEndDate})`;
       pdf.setFontSize(14);
       pdf.text(title, pdf.internal.pageSize.getWidth() / 2, 24, { align: 'center' });
       autoTable(pdf, {
-        head: [headers],
-        body: rows.map(row => row.map(value => String(value))),
+        head: [dailyHeaders],
+        body: dailyRows.map(row => row.map(value => String(value))),
         startY: 36,
         margin: { left: 18, right: 18 },
         styles: { fontSize: 6, cellPadding: 3, overflow: 'linebreak' },
         headStyles: { fillColor: [37, 99, 235] },
         horizontalPageBreak: true,
-        horizontalPageBreakRepeat: [0, 1],
+        horizontalPageBreakRepeat: [0, 2],
+      });
+      pdf.addPage();
+      pdf.setFontSize(12);
+      pdf.text('Daily Activity Logs', pdf.internal.pageSize.getWidth() / 2, 24, { align: 'center' });
+      autoTable(pdf, {
+        head: [activityHeaders],
+        body: activityRows.map(row => row.map(value => String(value))),
+        startY: 36,
+        margin: { left: 18, right: 18 },
+        styles: { fontSize: 6, cellPadding: 3, overflow: 'linebreak' },
+        headStyles: { fillColor: [37, 99, 235] },
+        horizontalPageBreak: true,
+        horizontalPageBreakRepeat: [0, 2],
       });
       pdf.save(`master_detailed_report_${reportStartDate}_to_${reportEndDate}.pdf`);
-      setToastMessage(`PDF report exported (${rows.length} records).`);
+      setToastMessage(`PDF report exported (${dailyRows.length} employee-days, ${activityRows.length} activity logs).`);
       setShowToast(true);
       setTimeout(() => setShowToast(false), 3000);
     } catch (error) {
       console.error('Failed to export detailed PDF report:', error);
-      window.alert('Could not generate the PDF report. Please try again.');
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      window.alert(`Could not generate the PDF activity report: ${message}`);
     } finally {
       setReportExporting(null);
     }

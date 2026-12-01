@@ -175,6 +175,36 @@ export interface ActivityLog {
   website?: string;
 }
 
+function normalizeActivityLogs(logs: ActivityLog[]): ActivityLog[] {
+  return logs.map(log => {
+    if (log.activity_type !== 'idle_reason' || log.idle_reason) return log;
+    const match = log.window_title?.match(/\(Reason:\s*(.+)\)$/);
+    return { ...log, idle_reason: match ? match[1] : log.window_title };
+  });
+}
+
+function getReportDateBounds(startDate: string, endDate: string): { start: Date; end: Date } {
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+  if (!datePattern.test(startDate) || !datePattern.test(endDate) || startDate > endDate) {
+    throw new Error('Choose a valid report start and end date.');
+  }
+
+  const start = new Date(`${startDate}T00:00:00`);
+  const end = new Date(`${endDate}T00:00:00`);
+  const toLocalDateString = (date: Date) =>
+    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  if (
+    Number.isNaN(start.getTime()) ||
+    Number.isNaN(end.getTime()) ||
+    toLocalDateString(start) !== startDate ||
+    toLocalDateString(end) !== endDate
+  ) {
+    throw new Error('Choose a valid report start and end date.');
+  }
+  end.setDate(end.getDate() + 1);
+  return { start, end };
+}
+
 export async function loginEmployee(
   employeeCode: string,
   employeeName: string,
@@ -580,14 +610,7 @@ export async function fetchRecentActivityLogs(limit = 100) {
     return [];
   }
 
-  const logs = data || [];
-  return logs.map(log => {
-    if (log.activity_type === 'idle_reason' && !log.idle_reason) {
-      const match = log.window_title?.match(/\(Reason:\s*(.+)\)$/);
-      log.idle_reason = match ? match[1] : log.window_title;
-    }
-    return log;
-  });
+  return normalizeActivityLogs(data || []);
 }
 
 export async function fetchActivityLogsByDate(dateString: string) {
@@ -609,14 +632,74 @@ export async function fetchActivityLogsByDate(dateString: string) {
     return [];
   }
 
-  const logs = data || [];
-  return logs.map(log => {
-    if (log.activity_type === 'idle_reason' && !log.idle_reason) {
-      const match = log.window_title?.match(/\(Reason:\s*(.+)\)$/);
-      log.idle_reason = match ? match[1] : log.window_title;
+  return normalizeActivityLogs(data || []);
+}
+
+export async function fetchActivityLogsByDateRange(startDate: string, endDate: string): Promise<ActivityLog[]> {
+  const { start, end } = getReportDateBounds(startDate, endDate);
+
+  const pageSize = 1000;
+  const logs: ActivityLog[] = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase
+      .from('activity_logs')
+      .select('*')
+      .gte('logged_at', start.toISOString())
+      .lt('logged_at', end.toISOString())
+      .order('logged_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + pageSize - 1) as {
+        data: ActivityLog[] | null;
+        error: PostgrestError | null;
+      };
+
+    if (error) {
+      console.error('Error fetching activity logs for report:', error);
+      throw error;
     }
-    return log;
-  });
+
+    const page = data || [];
+    logs.push(...page);
+    if (page.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  return normalizeActivityLogs(logs);
+}
+
+export async function fetchWorkSessionsByDateRange(startDate: string, endDate: string): Promise<WorkSession[]> {
+  getReportDateBounds(startDate, endDate);
+
+  const pageSize = 1000;
+  const sessions: WorkSession[] = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase
+      .from('work_sessions')
+      .select('*')
+      .gte('session_date', startDate)
+      .lte('session_date', endDate)
+      .order('session_date', { ascending: true })
+      .order('employee_id', { ascending: true })
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + pageSize - 1) as {
+        data: WorkSession[] | null;
+        error: PostgrestError | null;
+      };
+
+    if (error) {
+      console.error('Error fetching work sessions for report:', error);
+      throw error;
+    }
+
+    const page = data || [];
+    sessions.push(...page);
+    if (page.length < pageSize) break;
+    offset += pageSize;
+  }
+  return sessions;
 }
 
 export async function fetchEmployeeSessionByDate(employeeId: string, dateString: string): Promise<WorkSession | null> {
@@ -654,14 +737,7 @@ export async function fetchEmployeeActivityLogsByDate(employeeId: string, dateSt
     return [];
   }
 
-  const logs = data || [];
-  return logs.map(log => {
-    if (log.activity_type === 'idle_reason' && !log.idle_reason) {
-      const match = log.window_title?.match(/\(Reason:\s*(.+)\)$/);
-      log.idle_reason = match ? match[1] : log.window_title;
-    }
-    return log;
-  });
+  return normalizeActivityLogs(data || []);
 }
 
 export async function fetchEmployeeActivity(employeeId: string, limit = 100) {
