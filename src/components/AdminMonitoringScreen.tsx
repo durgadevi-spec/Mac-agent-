@@ -353,6 +353,7 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
   const [reportEndDate, setReportEndDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [reportDeptFilter, setReportDeptFilter] = useState('All Departments');
   const [reportSearch, setReportSearch] = useState('');
+  const [reportExporting, setReportExporting] = useState<'excel' | 'pdf' | null>(null);
   // Reports inner tab: 'summary' | 'chart' | 'exports'
   const [reportInnerTab, setReportInnerTab] = useState<'summary' | 'chart' | 'exports'>('summary');
 
@@ -1094,6 +1095,157 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const getDetailedReportData = () => {
+    const employeesById = new Map(employeesList.map(employee => [employee.id, employee]));
+    const search = reportSearch.trim().toLowerCase();
+    const sessions = _allRecentSessions
+      .filter(session => session.session_date >= reportStartDate && session.session_date <= reportEndDate)
+      .filter(session => {
+        const employee = employeesById.get(session.employee_id);
+        const department = employee?.department || 'Unknown';
+        if (reportDeptFilter !== 'All Departments' && department !== reportDeptFilter) return false;
+        if (!search) return true;
+        return [
+          employee?.name,
+          employee?.employee_code,
+          employee?.email,
+          session.employee_id,
+        ].some(value => value?.toLowerCase().includes(search));
+      })
+      .sort((a, b) => b.session_date.localeCompare(a.session_date));
+
+    const headers = [
+      'Employee Code',
+      'Employee',
+      'Department',
+      'Email',
+      'Session Date',
+      'Punch In',
+      'Work Started',
+      'Work Ended',
+      'Total Hours',
+      'Active Hours',
+      'Idle Hours',
+      'Productive Hours',
+      'Productivity %',
+      'Plan Submitted',
+      'Plan',
+    ];
+    const formatDateTime = (value: string | null | undefined) => {
+      if (!value) return '';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+    };
+    const rows = sessions.map(session => {
+      const employee = employeesById.get(session.employee_id);
+      const activeHours = session.active_seconds / 3600;
+      const idleHours = session.idle_seconds / 3600;
+      const productiveHours = session.productive_seconds / 3600;
+      return [
+        employee?.employee_code || '',
+        employee?.name || session.employee_id,
+        employee?.department || 'Unknown',
+        employee?.email || '',
+        session.session_date,
+        formatDateTime(session.punch_in_time),
+        formatDateTime(session.started_work_time),
+        formatDateTime(session.ended_work_time),
+        activeHours + idleHours,
+        activeHours,
+        idleHours,
+        productiveHours,
+        activeHours > 0 ? Math.round((session.productive_seconds / session.active_seconds) * 100) : 0,
+        session.plan_submitted ? 'Yes' : 'No',
+        session.plan_text || '',
+      ];
+    });
+
+    return { headers, rows };
+  };
+
+  const downloadMasterDetailedExcel = async () => {
+    setReportExporting('excel');
+    try {
+      const { default: ExcelJS } = await import('exceljs');
+      const { headers, rows } = getDetailedReportData();
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Detailed Report');
+      worksheet.addRow(headers);
+      rows.forEach(row => worksheet.addRow(row));
+      worksheet.columns = headers.map((header, index) => ({
+        header,
+        key: `column${index}`,
+        width: index === 14 ? 48 : index === 1 || index === 3 ? 26 : 18,
+      }));
+      worksheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      worksheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FF2563EB' },
+      };
+      worksheet.autoFilter = {
+        from: { row: 1, column: 1 },
+        to: { row: 1, column: headers.length },
+      };
+      worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+      const content = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([content], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(blob);
+      link.href = url;
+      link.download = `master_detailed_report_${reportStartDate}_to_${reportEndDate}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setToastMessage(`Excel report exported (${rows.length} records).`);
+      setShowToast(true);
+      setTimeout(() => setShowToast(false), 3000);
+    } catch (error) {
+      console.error('Failed to export detailed Excel report:', error);
+      window.alert('Could not generate the Excel report. Please try again.');
+    } finally {
+      setReportExporting(null);
+    }
+  };
+
+  const downloadMasterDetailedPDF = async () => {
+    setReportExporting('pdf');
+    try {
+      const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+        import('jspdf'),
+        import('jspdf-autotable'),
+      ]);
+      const { headers, rows } = getDetailedReportData();
+      const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+      const title = `Master Detailed Report (${reportStartDate} to ${reportEndDate})`;
+      pdf.setFontSize(14);
+      pdf.text(title, pdf.internal.pageSize.getWidth() / 2, 24, { align: 'center' });
+      autoTable(pdf, {
+        head: [headers],
+        body: rows.map(row => row.map(value => String(value))),
+        startY: 36,
+        margin: { left: 18, right: 18 },
+        styles: { fontSize: 6, cellPadding: 3, overflow: 'linebreak' },
+        headStyles: { fillColor: [37, 99, 235] },
+        horizontalPageBreak: true,
+        horizontalPageBreakRepeat: [0, 1],
+      });
+      pdf.save(`master_detailed_report_${reportStartDate}_to_${reportEndDate}.pdf`);
+      setToastMessage(`PDF report exported (${rows.length} records).`);
+      setShowToast(true);
+      setTimeout(() => setShowToast(false), 3000);
+    } catch (error) {
+      console.error('Failed to export detailed PDF report:', error);
+      window.alert('Could not generate the PDF report. Please try again.');
+    } finally {
+      setReportExporting(null);
+    }
   };
 
   return (
@@ -2436,12 +2588,20 @@ const AdminMonitoringScreen: React.FC<AdminMonitoringScreenProps> = ({
                     <FileText className="w-4 h-4 text-rose-500" />
                     Summary PDF
                   </button>
-                  <button className="flex items-center gap-2 px-3 py-2 border border-blue-200 bg-blue-50/50 rounded-lg text-blue-700 text-sm font-semibold hover:bg-blue-50 transition shadow-sm">
-                    <FileSpreadsheet className="w-4 h-4 text-blue-600" />
+                  <button
+                    onClick={downloadMasterDetailedExcel}
+                    disabled={reportExporting !== null}
+                    className="flex items-center gap-2 px-3 py-2 border border-blue-200 bg-blue-50/50 rounded-lg text-blue-700 text-sm font-semibold hover:bg-blue-50 transition shadow-sm disabled:opacity-50"
+                  >
+                    {reportExporting === 'excel' ? <RefreshCw className="w-4 h-4 text-blue-600 animate-spin" /> : <FileSpreadsheet className="w-4 h-4 text-blue-600" />}
                     Master Detailed (Excel)
                   </button>
-                  <button className="flex items-center gap-2 px-3 py-2 border border-blue-200 bg-blue-50/50 rounded-lg text-blue-700 text-sm font-semibold hover:bg-blue-50 transition shadow-sm">
-                    <FileText className="w-4 h-4 text-blue-600" />
+                  <button
+                    onClick={downloadMasterDetailedPDF}
+                    disabled={reportExporting !== null}
+                    className="flex items-center gap-2 px-3 py-2 border border-blue-200 bg-blue-50/50 rounded-lg text-blue-700 text-sm font-semibold hover:bg-blue-50 transition shadow-sm disabled:opacity-50"
+                  >
+                    {reportExporting === 'pdf' ? <RefreshCw className="w-4 h-4 text-blue-600 animate-spin" /> : <FileText className="w-4 h-4 text-blue-600" />}
                     Master Detailed (PDF)
                   </button>
                 </div>
