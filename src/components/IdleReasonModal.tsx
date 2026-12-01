@@ -26,6 +26,7 @@ export default function IdleReasonModal({
 
   const [countdown, setCountdown] = useState(countdownSeconds);
   const [reason, setReason] = useState('');
+  const [reasonError, setReasonError] = useState('');
   const [awayReason, setAwayReason] = useState('Select Reason');
 
   useEffect(() => {
@@ -55,6 +56,11 @@ export default function IdleReasonModal({
   };
 
   const handleSubmit = (wasWorking: boolean) => {
+    if (wasWorking && !reason.trim()) {
+      setReasonError('Please enter a reason before submitting.');
+      return;
+    }
+
     const finalReason = wasWorking 
       ? reason 
       : (awayReason !== 'Select Reason' ? `[${awayReason}] ${reason}` : reason);
@@ -146,9 +152,15 @@ export default function IdleReasonModal({
                   <label className="block text-sm text-slate-600 mb-2">Describe your activity in detail:</label>
                   <textarea 
                     value={reason}
-                    onChange={(e) => setReason(e.target.value)}
+                    onChange={(e) => {
+                      setReason(e.target.value);
+                      if (e.target.value.trim()) setReasonError('');
+                    }}
                     className="w-full border border-emerald-600 rounded p-3 h-24 outline-none focus:ring-1 focus:ring-emerald-600 resize-none"
                   />
+                  {reasonError && (
+                    <p className="mt-2 text-sm text-red-600" role="alert">{reasonError}</p>
+                  )}
                 </div>
 
                 <div className="flex items-end justify-between mt-auto">

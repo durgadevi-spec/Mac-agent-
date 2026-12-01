@@ -845,6 +845,29 @@ async function startAgentIfAllowed() {
   }
 }
 
+function restoreAgentWindowAfterResume() {
+  if (process.platform !== 'darwin' || !gotLock) return;
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    void startAgentIfAllowed();
+    return;
+  }
+
+  try {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    if (windowLocked) {
+      mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      mainWindow.setAlwaysOnTop(true, lockedWindowLevel());
+      mainWindow.moveTop();
+      app.focus({ steal: true });
+    }
+    mainWindow.focus();
+  } catch (error) {
+    console.error('[Startup] Failed to restore agent window after system resume:', error);
+  }
+}
+
 // ─── App ready ────────────────────────────────────────────────────────────────
 app.on('ready', async () => {
   if (!gotLock) return;
@@ -857,6 +880,9 @@ app.on('ready', async () => {
   setTimesheetDbUrlGetter(getTimesheetDbUrl);
   startMacAgentControlPolling();
   registerWindowsStartup();
+  if (process.platform === 'darwin') {
+    powerMonitor.on('resume', restoreAgentWindowAfterResume);
+  }
   await startAgentIfAllowed();
 });
 
